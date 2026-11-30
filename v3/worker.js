@@ -451,11 +451,11 @@ chrome.runtime.onMessage.addListener((request, sender, response) => {
   }
   else if (request.method === 'remove-hosts') {
     // remove one or more blocked hostnames from the popup, honoring the
-    // master password unless the user opted out for adding/removing rules
+    // master password unless the user opted out for removing rules
     chrome.storage.local.get({
       'blocked': [],
       'notes': {},
-      'no-password-on-add': false,
+      'no-password-on-remove': false,
       'sha256': '',
       'password': ''
     }).then(prefs => {
@@ -471,7 +471,7 @@ chrome.runtime.onMessage.addListener((request, sender, response) => {
           changed: Math.random() // make sure the blocker reloads
         }, () => response(true));
       };
-      if ((prefs.password || prefs.sha256) && prefs['no-password-on-add'] === false) {
+      if ((prefs.password || prefs.sha256) && prefs['no-password-on-remove'] === false) {
         prompt(translate('bg_msg_17')).then(password => {
           if (password) {
             sha256.validate({password}, doRemove, msg => {
