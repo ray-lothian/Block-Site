@@ -1,98 +1,227 @@
 /* global notify */
 
 const schedule = {
-  async update() {
-    // clear schedule alarms
-    const rules = await chrome.declarativeNetRequest.getDynamicRules();
-    for (const a of await chrome.alarms.getAll()) {
-      if (a.name.startsWith('schedule.')) {
-        await chrome.alarms.clear(a.name);
+  update() {
+    return enqueue(reconcile);
+  }
+};
+
+/* serialize all schedule mutations (alarms, storage changes, idle checks) */
+let queue = Promise.resolve();
+const enqueue = task => {
+  const run = queue.then(task, task);
+  queue = run.catch(() => {});
+  return run;
+};
+
+const scheduleDays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const END_OF_DAY = 24 * 60;
+
+const parseWindow = (start, end) => {
+  if (typeof start !== 'string' || typeof end !== 'string') {
+    return null;
+  }
+  const [sh, sm] = start.split(':').map(Number);
+  const [eh, em] = end.split(':').map(Number);
+  if ([sh, sm, eh, em].some(Number.isNaN)) {
+    return null;
+  }
+  const from = sh * 60 + sm;
+  // "23:59" is the highest value the time input accepts; treat it as
+  // end-of-day so the last minute of the day is not left out
+  const to = eh === 23 && em === 59 ? END_OF_DAY : eh * 60 + em;
+  return [from, to];
+};
+
+const filterForRule = rule => rule === 'global' ? '^http.*' : rule;
+
+const isExpectedRule = (r, filter) => {
+  return r.priority === 4 &&
+    r.action?.type === 'allow' &&
+    r.condition?.isUrlFilterCaseSensitive === false &&
+    r.condition?.regexFilter === filter &&
+    Array.isArray(r.condition?.resourceTypes) &&
+    r.condition.resourceTypes.length === 2 &&
+    r.condition.resourceTypes.includes('main_frame') &&
+    r.condition.resourceTypes.includes('sub_frame');
+};
+
+const makeRule = (id, filter) => ({
+  id,
+  priority: 4,
+  action: {
+    type: 'allow'
+  },
+  condition: {
+    isUrlFilterCaseSensitive: false,
+    regexFilter: filter,
+    resourceTypes: ['main_frame', 'sub_frame']
+  }
+});
+
+/* wall-clock time (ms) of day/time in the schedule-offset-adjusted frame */
+const occurrence = (shiftedNow, dayIndex, minutes, offsetMs) => {
+  const date = new Date(shiftedNow.getTime());
+  date.setHours(0, 0, 0, 0);
+  date.setDate(date.getDate() + (dayIndex - shiftedNow.getDay()));
+  date.setHours(0, minutes, 0, 0);
+  return date.getTime() - offsetMs;
+};
+
+const reconcile = async () => {
+  const prefs = await chrome.storage.local.get({
+    'schedule': {},
+    'schedules': {},
+    'schedule-offset': 0 // in minutes
+  });
+  const offsetMs = (Number(prefs['schedule-offset']) || 0) * 60 * 1000;
+
+  const schedules = Object.assign({}, prefs.schedules);
+  if (prefs.schedule && Object.keys(prefs.schedule).length) {
+    schedules.global = prefs.schedule;
+  }
+
+  const now = Date.now();
+  const shiftedNow = new Date(now + offsetMs);
+  const currentMinute = shiftedNow.getHours() * 60 + shiftedNow.getMinutes() +
+    shiftedNow.getSeconds() / 60 + shiftedNow.getMilliseconds() / 60000;
+  const currentDay = shiftedNow.getDay();
+
+  const windows = [];
+  const notified = new Set();
+  for (const [rule, value] of Object.entries(schedules)) {
+    const times = value?.times || {};
+    for (const [day, arr] of Object.entries(times)) {
+      const dayIndex = scheduleDays.indexOf(day);
+      if (dayIndex === -1 || Array.isArray(arr) === false) {
+        continue;
       }
-    }
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: rules.filter(r => r.id > 999).map(r => r.id)
-    });
-    // schedules
-    const prefs = await chrome.storage.local.get({
-      'schedule': {},
-      'schedules': {},
-      'schedule-offset': 0 // in minutes
-    });
-
-    const schedules = prefs.schedules;
-    if (Object.keys(prefs.schedule).length) {
-      schedules['global'] = prefs.schedule;
-    }
-    // set alarms
-    const now = Date.now();
-    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    for (const [rule, value] of Object.entries(schedules)) {
-      for (const [day, arr] of Object.entries(value.times)) {
-        for (const o of arr) {
-          const base = new Date();
-          // apply offset to the base date so the weekday and time are in the
-          // offset-adjusted frame
-          base.setTime(
-            base.getTime() + prefs['schedule-offset'] * 60 * 1000
-          );
-          base.setDate(
-            base.getDate() + (days.indexOf(day) - base.getDay())
-          );
-
-          const start = new Date(base);
-          const [sh, sm] = o.start.split(':');
-          start.setSeconds(0);
-          start.setMinutes(Number(sm));
-          start.setHours(Number(sh));
-
-          const end = new Date(base);
-          const [eh, em] = o.end.split(':');
-          end.setSeconds(0);
-          end.setMinutes(Number(em));
-          end.setHours(Number(eh));
-          // "23:59" is the highest value the time input accepts; treat it as
-          // end-of-day so the last minute of the day is not left out
-          if (Number(eh) === 23 && Number(em) === 59) {
-            end.setHours(24, 0, 0);
-          }
-
-          // remove the offset from both boundaries
-          start.setTime(
-            start.getTime() - prefs['schedule-offset'] * 60 * 1000
-          );
-          end.setTime(
-            end.getTime() - prefs['schedule-offset'] * 60 * 1000
-          );
-
-          if (start.getTime() < now && end.getTime() < now) {
-            start.setDate(start.getDate() + 7);
-            end.setDate(end.getDate() + 7);
-          }
-
-          if (start.getTime() >= end.getTime()) {
+      for (const o of arr) {
+        const range = parseWindow(o?.start, o?.end);
+        if (range === null) {
+          continue;
+        }
+        const [start, end] = range;
+        if (start >= end) {
+          const key = rule + '|' + day;
+          if (notified.has(key) === false) {
+            notified.add(key);
             notify(`Schedule time for "${day}" - "${rule}" rule is ignored!
 
 "From" must be less than "To"`);
-            continue;
           }
+          continue;
+        }
+        windows.push({ rule, day: dayIndex, start, end });
+      }
+    }
+  }
 
-          const guid = (Math.random() + 1).toString(36).substring(7);
+  // which allow rules should exist right now (union of active windows)
+  const desiredFilters = new Set();
+  for (const w of windows) {
+    if (w.day === currentDay && w.start <= currentMinute && currentMinute < w.end) {
+      desiredFilters.add(filterForRule(w.rule));
+    }
+  }
 
-          chrome.alarms.create('schedule.start.' + guid + '.' + rule, {
-            when: start.getTime(),
-            periodInMinutes: 7 * 24 * 60
-          });
-          chrome.alarms.create('schedule.end.' + guid + '.' + rule, {
-            when: end.getTime(),
-            periodInMinutes: 7 * 24 * 60
-          });
+  // diff dynamic rules (id >= 1000 are owned by schedules)
+  const rules = await chrome.declarativeNetRequest.getDynamicRules();
+  const usedIds = new Set(rules.filter(r => r.id < 1000).map(r => r.id));
+  const existing = new Map(); // filter -> rules with that filter
+  const removeRuleIds = [];
+  for (const r of rules.filter(r => r.id >= 1000)) {
+    const filter = r.condition?.regexFilter;
+    if (desiredFilters.has(filter) && existing.has(filter) === false &&
+      isExpectedRule(r, filter)) {
+      existing.set(filter, r);
+      usedIds.add(r.id);
+    }
+    else {
+      removeRuleIds.push(r.id);
+    }
+  }
+  const addRules = [];
+  const failedRules = [];
+  for (const filter of desiredFilters) {
+    if (existing.has(filter)) {
+      continue;
+    }
+    let id = 1000;
+    while (usedIds.has(id)) {
+      id += 1;
+    }
+    usedIds.add(id);
+    addRules.push(makeRule(id, filter));
+    failedRules.push(filter);
+  }
+  if (addRules.length || removeRuleIds.length) {
+    try {
+      await chrome.declarativeNetRequest.updateDynamicRules({
+        addRules,
+        removeRuleIds
+      });
+    }
+    catch (e) {
+      notify(`Cannot apply schedule rule${failedRules.length > 1 ? 's' : ''}:
+${failedRules.join(', ')}
+
+Error: ${e.message}`);
+    }
+  }
+
+  // schedule one-shot alarms at the next boundary of every rule
+  const nextBoundary = new Map(); // rule -> when
+  for (const w of windows) {
+    for (const week of [-1, 0, 1]) {
+      for (const minutes of [w.start, w.end]) {
+        const base = occurrence(shiftedNow, w.day, minutes, offsetMs);
+        // shift by whole weeks in wall-clock terms (DST-safe)
+        const date = new Date(base + offsetMs);
+        date.setDate(date.getDate() + week * 7);
+        const when = date.getTime() - offsetMs;
+        if (when > now) {
+          const prev = nextBoundary.get(w.rule);
+          if (prev === undefined || when < prev) {
+            nextBoundary.set(w.rule, when);
+          }
         }
       }
     }
   }
+
+  const alarmNames = new Map(); // name -> when
+  let index = 0;
+  for (const [rule, when] of nextBoundary) {
+    alarmNames.set('schedule.next.' + index + '.' + rule, when);
+    index += 1;
+  }
+
+  const alarms = await chrome.alarms.getAll();
+  const currentScheduleAlarms = new Map();
+  for (const a of alarms) {
+    if (a.name.startsWith('schedule.')) {
+      currentScheduleAlarms.set(a.name, a);
+    }
+  }
+  for (const [name, when] of alarmNames) {
+    const a = currentScheduleAlarms.get(name);
+    if (a && Math.abs(a.scheduledTime - when) < 1000 &&
+      a.periodInMinutes === undefined) {
+      currentScheduleAlarms.delete(name);
+      continue;
+    }
+    await chrome.alarms.create(name, { when });
+    currentScheduleAlarms.delete(name);
+  }
+  for (const name of currentScheduleAlarms.keys()) {
+    await chrome.alarms.clear(name);
+  }
 };
+
 chrome.storage.onChanged.addListener(prefs => {
-  if (prefs.schedule || prefs.schedules || prefs.reverse) {
+  if (prefs.schedule || prefs.schedules || prefs.reverse ||
+    prefs['schedule-offset']) {
     schedule.update();
   }
 });
@@ -108,7 +237,7 @@ chrome.storage.onChanged.addListener(prefs => {
   chrome.runtime.onInstalled.addListener(once);
 }
 
-/* recompute weekly alarms when the timezone offset changes */
+/* daily reconcile at midnight (also catches timezone offset changes) */
 {
   const ALARM = 'timezone-offset-check';
   const KEY = 'schedule-last-timezone-offset';
@@ -125,12 +254,8 @@ chrome.storage.onChanged.addListener(prefs => {
   const check = async () => {
     try {
       const offset = new Date().getTimezoneOffset();
-      const prefs = await chrome.storage.local.get({
-        [KEY]: null
-      });
-      if (prefs[KEY] !== null && prefs[KEY] !== offset) {
-        await schedule.update();
-      }
+      // daily safety net: also repairs lost/mis-phased alarms and missed windows
+      await schedule.update();
       await chrome.storage.local.set({
         [KEY]: offset
       });
@@ -172,58 +297,9 @@ chrome.storage.onChanged.addListener(prefs => {
   }
 }
 
-const schTMPIds = {}; // in case more than one schedule fired
-chrome.alarms.onAlarm.addListener(async o => {
-  if (o.name.startsWith('schedule.') === false) {
-    return;
-  }
-
-  const rule = o.name.replace('schedule.', '')
-    .replace('start.', '')
-    .replace('end.', '')
-    .replace(/^[^.]+\./, '');
-
-  const rules = await chrome.declarativeNetRequest.getDynamicRules();
-  if (o.name.startsWith('schedule.start.')) {
-    // find free id
-    const ids = rules.map(r => r.id);
-    for (let id = 1000; ; id += 1) {
-      if (ids.indexOf(id) === -1 && schTMPIds[id] !== true) {
-        schTMPIds[id] = true;
-        chrome.declarativeNetRequest.updateDynamicRules({
-          addRules: [{
-            id,
-            'priority': 4,
-            'action': {
-              'type': 'allow'
-            },
-            'condition': {
-              'isUrlFilterCaseSensitive': false,
-              'regexFilter': rule === 'global' ? '^http.*' : rule,
-              'resourceTypes': ['main_frame', 'sub_frame']
-            }
-          }]
-        }).then(() => {
-          delete schTMPIds[id];
-        }).catch(e => notify(`Cannot apply "${rule}" schedule rule:
-
-Error: ${e.message}`));
-        break;
-      }
-    }
-  }
-  else {
-    const removeRuleIds = rules.filter(r => r.id > 999).filter(r => {
-      if (rule === 'global') {
-        return r.condition.regexFilter === '^http.*';
-      }
-      else {
-        return r.condition.regexFilter === rule;
-      }
-    }).map(r => r.id);
-
-    chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds
-    });
+/* alarms only trigger a reconcile; the current wall-clock time decides the state */
+chrome.alarms.onAlarm.addListener(o => {
+  if (o.name.startsWith('schedule.')) {
+    schedule.update();
   }
 });
